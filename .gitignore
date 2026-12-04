@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Generated model checkpoints, LLM replies, and experiment metrics
+/outputs/
+
+# W&B local run files (runs normally store these under outputs/)
+/wandb/
+
+# Coding-agent instructions (as in Project 1)
+AGENTS.md

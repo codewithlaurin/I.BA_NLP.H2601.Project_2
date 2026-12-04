@@ -1,0 +1,14 @@
+[project]
+name = "i-ba-nlp-h2601-project-2"
+version = "0.1.0"
+description = "ART with a random-init BERT, a pretrained BERT, and a prompted LLM"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "datasets>=5.0.1",
+    "numpy>=2.5.3",
+    "torch>=2.14.0",
+    "tqdm>=4.70.1",
+    "transformers>=5.23.0,<6",
+    "wandb>=0.30.0",
+]

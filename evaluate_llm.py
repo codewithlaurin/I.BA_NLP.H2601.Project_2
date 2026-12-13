@@ -17,9 +17,9 @@ import wandb
 
 from src.art_reasoning.data import load_art_dataset
 from src.art_reasoning.llm_prompts import (
-    ANSWER_PATTERN, PROMPT_STYLES, QUESTION, SYSTEM_PROMPT,
+    ANSWER_PATTERN, PERSONAS, PROMPT_STYLES, QUESTION,
     THINKING_ANSWER_PATTERN, THINKING_END, THINKING_INSTRUCTIONS, THINKING_QUESTION,
-    build_messages, choose_demonstrations, parse_answer,
+    build_messages, choose_demonstrations, parse_answer, system_prompt,
 )
 from src.art_reasoning.tracking import TrackingConfig, run_details, start_run
 
@@ -99,7 +99,9 @@ def swap_hypotheses(example: dict) -> dict:
 def answer_probabilities(first_token_logprobs: list[dict] | None, swapped: bool) -> list[float] | None:
     """P(hypothesis 1), P(hypothesis 2) in dataset order, normalized over the digits 1 and 2.
 
-    Used as a confidence score only; the prediction is still the generated answer.
+    None if neither digit is among the top alternatives. In this script the prediction is still
+    the generated answer; combine_llm_orders.py averages these probabilities over both hypothesis
+    orders and predicts from the average.
     """
     digits = {}
     for alternative in first_token_logprobs or []:
@@ -199,6 +201,7 @@ def log_to_wandb(run: wandb.Run, metrics: dict, records: list[dict], split: str)
 
 
 def main() -> None:
+    # --- Command-line arguments ---
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", choices=("validation", "test"), default="validation",
                         help="Use test only once, after the prompt is frozen on validation")
@@ -212,6 +215,8 @@ def main() -> None:
                         help="Present hypothesis 2 first (analysis of position bias)")
     parser.add_argument("--answer-logprobs", type=int, metavar="K",
                         help="Also request the top K alternatives of the answer token (confidence)")
+    parser.add_argument("--persona", choices=sorted(PERSONAS),
+                        help="Put this persona sentence before the system prompt (persona experiment)")
     parser.add_argument("--max-tokens", type=int,
                         help="Output token limit; default 16, or 8192 for a -thinking model")
     parser.add_argument("--workers", type=int, default=4, help="Parallel API requests")
@@ -223,12 +228,16 @@ def main() -> None:
     parser.add_argument("--wandb-project", default="nlp-transformers")
     parser.add_argument("--wandb-group", default="P2-LLM")
     args = parser.parse_args()
+
+    # --- Argument validation (thinking models get other defaults and restrictions) ---
     thinking = args.model.endswith("-thinking")
     if args.max_tokens is None:
         # One of the first 10 validation replies used 4,030 tokens; cut-off replies are invalid.
         args.max_tokens = 8192 if thinking else 16
     if thinking and args.answer_logprobs:
         parser.error("--answer-logprobs needs a non-thinking model: its first token is the answer")
+    if thinking and args.persona:
+        parser.error("--persona needs a non-thinking model: the thinking model gets no system prompt")
     if thinking and args.prompt == "few_shot":
         parser.error("the thinking model is evaluated zero-shot (demonstrations contain no reasoning)")
     if args.prompt == "few_shot" and (args.shots < 2 or args.shots % 2):
@@ -236,12 +245,14 @@ def main() -> None:
     if min(args.workers, args.max_tokens, args.limit or 1) < 1 or args.temperature < 0:
         parser.error("workers, max tokens, and limit must be positive; temperature nonnegative")
 
+    # --- API key and model check: fail before any data is loaded ---
     key = read_api_key()
     available = request_json(f"{args.base_url}/models", key)["data"]
     listing = next((model for model in available if model["id"] == args.model), None)
     if listing is None:
         parser.error(f"{args.model} is not served; available: {[m['id'] for m in available]}")
 
+    # --- Data and few-shot demonstrations (drawn from train, never from the evaluated split) ---
     data = load_art_dataset(include_test=args.split == "test")
     examples = data[args.split]
     if args.limit:
@@ -252,20 +263,25 @@ def main() -> None:
     )
     demonstrations = [data["train"][i] for i in demonstration_indices]
 
+    # --- Run name and output directory ---
     prompt_label = f"few-shot {shots}" if shots else "zero-shot"
     model_label = args.model.split("/")[-1]
     run_name = f"LLM | {model_label} | {prompt_label} | {args.split}"
+    run_name += f" | persona {args.persona}" if args.persona else ""
     run_name += " | swapped order" if args.swap_hypotheses else ""
     run_name += " | answer probabilities" if args.answer_logprobs else ""
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output_dir = args.resume or args.output_dir or (
         Path("outputs/project2/llm")
         / (f"{args.prompt}{shots or ''}{'_thinking' if thinking else ''}"
+           f"{'_' + args.persona if args.persona else ''}"
            f"{'_swapped' if args.swap_hypotheses else ''}{'_logprobs' if args.answer_logprobs else ''}"
            f"_{args.split}_{timestamp}")
     )
     if not args.resume:
         output_dir.mkdir(parents=True, exist_ok=False)
+
+    # --- Run configuration: everything that determines the replies ---
     settings = {
         "approach": "prompted LLM", "run_name": run_name,
         "model": args.model, "model_listing": listing, "base_url": args.base_url,
@@ -274,7 +290,7 @@ def main() -> None:
         "split": args.split, "examples": len(examples), "limit": args.limit,
         "prompt_style": args.prompt, "shots": shots, "shot_seed": args.shot_seed if shots else None,
         "demonstration_indices": demonstration_indices,
-        "system_prompt": None if thinking else SYSTEM_PROMPT,
+        "system_prompt": None if thinking else system_prompt(args.persona),
         "instructions_in_user_message": THINKING_INSTRUCTIONS if thinking else None,
         "question": THINKING_QUESTION if thinking else QUESTION,
         "answer_pattern": (THINKING_ANSWER_PATTERN if thinking else ANSWER_PATTERN).pattern,
@@ -283,6 +299,7 @@ def main() -> None:
         # None for the standard runs, so runs from before these options can still be resumed.
         "hypothesis_order": "swapped" if args.swap_hypotheses else None,
         "answer_logprobs": args.answer_logprobs,
+        "persona": args.persona,
         "temperature": args.temperature, "max_tokens": args.max_tokens, "workers": args.workers,
         # A thinking reply near max_tokens takes about 2 minutes (about 70 tokens/s, 2026-12-03),
         # and a retry at temperature 0 repeats the same generation, so 120 s would always fail.
@@ -290,6 +307,8 @@ def main() -> None:
         "dataset_fingerprint": examples._fingerprint,
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
+
+    # --- Resume: require the same settings and reload the replies saved so far ---
     records, run_id = [], None
     if args.resume:
         saved = json.loads((output_dir / "config.json").read_text())
@@ -308,12 +327,15 @@ def main() -> None:
     print(f"{run_name}: {len(examples)} examples, {len(records)} already saved -> {output_dir}",
           flush=True)
 
+    # --- Experiment tracking (W&B) ---
     tracking_config = TrackingConfig(project=args.wandb_project, mode=args.wandb_mode)
     with start_run(settings, run_name, output_dir, tracking_config, args.wandb_group,
                    job_type="evaluate", run_id=run_id) as tracking:
         # Written first, so an interrupted run can be resumed into the same W&B run.
         (output_dir / "wandb.json").write_text(
             json.dumps(run_details(tracking, args.wandb_mode), indent=2) + "\n")
+
+        # --- Requests: send the remaining examples in parallel, save replies in dataset order ---
         pending = examples.select(range(len(records), len(examples)))
         started = time.perf_counter()
         with ThreadPoolExecutor(args.workers) as pool, \
@@ -321,7 +343,7 @@ def main() -> None:
             futures = [
                 pool.submit(ask_model, args.base_url, key, settings,
                             build_messages(swap_hypotheses(example) if args.swap_hypotheses
-                                           else example, demonstrations, thinking))
+                                           else example, demonstrations, thinking, args.persona))
                 for example in pending
             ]
             try:
@@ -330,6 +352,7 @@ def main() -> None:
                     start=len(records),
                 ):
                     reply = future.result()
+                    # Parse the answer, then append the record and flush it, so a crash keeps it.
                     position = parse_answer(reply["raw_response"], thinking)
                     # The answer names a position; with swapped order, position 1 is hypothesis 2.
                     predicted = 3 - position if args.swap_hypotheses and position else position
@@ -349,6 +372,8 @@ def main() -> None:
                 # Do not keep sending (and paying for) queued requests after a failure.
                 pool.shutdown(cancel_futures=True)
                 raise
+
+        # --- Metrics over all replies (saved and new), logged to W&B ---
         metrics = {
             "split": args.split, **count_replies(records, thinking),
             # Wall time of this session only; a resumed run reports when it resumed and from where.
@@ -358,6 +383,8 @@ def main() -> None:
             **run_details(tracking, args.wandb_mode),
         }
         log_to_wandb(tracking, metrics, records, args.split)
+
+    # --- Write metrics.json and print the headline numbers ---
     (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     print(json.dumps({name: metrics[name] for name in
                       ("accuracy", "invalid_rate", "accuracy_on_valid", "runtime_seconds")}), flush=True)

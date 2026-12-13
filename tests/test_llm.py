@@ -6,7 +6,8 @@ import unittest
 from combine_llm_orders import average_prediction, combine
 from evaluate_llm import answer_probabilities, swap_hypotheses
 from src.art_reasoning.llm_prompts import (
-    SYSTEM_PROMPT, THINKING_END, build_messages, choose_demonstrations, format_example, parse_answer,
+    PERSONAS, SYSTEM_PROMPT, THINKING_END, build_messages, choose_demonstrations, format_example,
+    parse_answer,
 )
 
 EXAMPLE = {
@@ -64,6 +65,16 @@ class PromptTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in build_messages(EXAMPLE, thinking=True)], ["user"])
         with self.assertRaises(ValueError):
             build_messages(EXAMPLE, [EXAMPLE], thinking=True)
+
+    def test_persona_sentence_goes_before_the_unchanged_system_prompt(self):
+        messages = build_messages(EXAMPLE, [EXAMPLE], persona="logic_expert")
+        self.assertEqual(messages[0]["content"], "You are a logic expert. " + SYSTEM_PROMPT)
+        self.assertEqual(messages[1:], build_messages(EXAMPLE, [EXAMPLE])[1:])
+        self.assertTrue(all(sentence.endswith(".") for sentence in PERSONAS.values()))
+
+    def test_thinking_model_gets_no_persona(self):
+        with self.assertRaises(ValueError):
+            build_messages(EXAMPLE, thinking=True, persona="logic_expert")
 
 
 class AnswerProbabilitiesTest(unittest.TestCase):

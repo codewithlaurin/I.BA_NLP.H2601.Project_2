@@ -20,6 +20,7 @@ from src.art_reasoning.transformer_data import OCCLUSIONS, CandidateCollator, Ca
 
 
 def main() -> None:
+    # --- Command-line arguments ---
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--split", choices=("train", "validation", "test"), default="validation")
@@ -30,6 +31,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("batch size must be positive")
+
+    # --- Occlusion: default to the training input; a hypothesis-only model only accepts its own ---
     run_dir = args.checkpoint.parent
     # Runs from before --occlude existed were trained on full input.
     trained_occlude = json.loads((run_dir / "config.json").read_text()).get("occlude", "none")
@@ -37,6 +40,8 @@ def main() -> None:
     if trained_occlude != "none" and occlude != trained_occlude:
         parser.error(f"this model was trained with --occlude {trained_occlude}; "
                      "evaluate it on the same input")
+
+    # --- Model: rebuilt from the run directory, so no Hugging Face download is needed ---
     device = select_device() if args.device == "auto" else torch.device(args.device)
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     tokenizer = AutoTokenizer.from_pretrained(run_dir / "tokenizer", local_files_only=True)
@@ -45,10 +50,14 @@ def main() -> None:
     ))
     model.load_state_dict(saved["model_state"])
     model.to(device).eval()
+
+    # --- Data: the requested split, tokenized like in training ---
     raw = load_dataset(DATASET_NAME, split=args.split)
     data = CandidateDataset(raw, tokenizer, model.encoder.config.max_position_embeddings,
                             occluded=OCCLUSIONS[occlude])
     loader = DataLoader(data, batch_size=args.batch_size, collate_fn=CandidateCollator(tokenizer))
+
+    # --- Inference: loss, confusion matrix and one prediction record per example ---
     confusion = torch.zeros(2, 2, dtype=torch.long)
     loss_sum = correct = count = 0
     predictions = []
@@ -61,6 +70,7 @@ def main() -> None:
             probabilities = logits.softmax(dim=-1).cpu().tolist()
             predicted = logits.argmax(dim=-1).cpu().tolist()
             labels = batch.labels.cpu().tolist()
+            # The loader does not shuffle, so the running count is the example's index in raw.
             for scores, probabilities_i, prediction, label in zip(
                 logits.cpu().tolist(), probabilities, predicted, labels, strict=True
             ):
@@ -72,6 +82,8 @@ def main() -> None:
                     "logits": scores, "probabilities": probabilities_i,
                 })
                 count += 1
+
+    # --- Metrics, with what is needed to trace them to the exact checkpoint and data ---
     if count != len(raw) or count == 0:
         raise RuntimeError("Evaluation must include every example exactly once")
     with args.checkpoint.open("rb") as stream:
@@ -90,6 +102,8 @@ def main() -> None:
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "inference_seconds": perf_counter() - started,
     }
+
+    # --- Output files: <split>_metrics.json and <split>_predictions.jsonl in the run directory ---
     # Occlusion ablations get their own files, so the results on the training input are never
     # overwritten. A hypothesis-only model evaluated on its own input writes the usual files.
     prefix = args.split if occlude == trained_occlude else f"{args.split}_without-{occlude}"

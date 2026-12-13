@@ -5,8 +5,7 @@
 # Stage 1 (batch 128, linear, dropout 0.1): at 1e-5 training accuracy reaches 0.94 while validation loss
 # rises from 0.386 (epoch 2) to 0.47; at 1e-4 training accuracy reaches 0.999 and validation loss 0.76.
 # Dropout and learning rate interact, so dropout 0.3 is tested at both candidate rates. The dropout 0.1
-# runs at 1e-5 and 1e-4 exist from stage 1. No half-decade learning rate (see "Stage 2 design" in
-# PROJECT2.md).
+# runs at 1e-5 and 1e-4 exist from stage 1.
 name: P2-Dropout-Pretrained
 description: Pretrained, linear, lr {1e-5, 1e-4}, dropout 0.3, seed 42.
 program: train_transformer.py

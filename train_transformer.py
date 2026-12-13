@@ -31,10 +31,7 @@ RESUME_SETTINGS = (
     "initialization", "epochs", "learning_rate", "weight_decay", "dropout", "scheduler",
     "warmup_ratio", "seed",
 )
-# Share of steps spent increasing the learning rate, unless --warmup-ratio is given: the original
-# BERT fine-tuning value for linear, PyTorch's OneCycleLR default for onecycle (reasons in PROJECT2.md).
 DEFAULT_WARMUP_RATIO = {"linear": 0.1, "onecycle": 0.3}
-# bert-base-cased's own dropout probability; run names mention dropout only when it differs.
 DEFAULT_DROPOUT = 0.1
 OCCLUSION_NAMES = {"observation_1": "without O1", "observation_2": "without O2",
                    "observations": "hypotheses only"}
@@ -135,6 +132,7 @@ def find_max_batch_size(
 
 
 def main() -> None:
+    # --- Command-line arguments ---
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initialization", choices=("pretrained", "random"), default="pretrained")
     parser.add_argument("--epochs", type=int, default=10, help="Epoch cap; also the schedule length")
@@ -164,6 +162,8 @@ def main() -> None:
     parser.add_argument("--wandb-project", default="nlp-transformers")
     parser.add_argument("--wandb-group")
     args = parser.parse_args()
+
+    # --- Argument validation ---
     if min(args.epochs, args.patience) < 1:
         parser.error("epochs and patience must be positive")
     if args.max_batch_size is not None and args.max_batch_size < 1:
@@ -178,9 +178,13 @@ def main() -> None:
         args.warmup_ratio = DEFAULT_WARMUP_RATIO[args.scheduler]
     if not 0 <= args.warmup_ratio < 1 or (args.scheduler == "onecycle" and args.warmup_ratio == 0):
         parser.error("warmup ratio must be in [0, 1), and above 0 for onecycle")
+
+    # --- Seed, device and run name ---
     seed_everything(args.seed)
     device = select_device() if args.device == "auto" else torch.device(args.device)
     run_name, directory_name = describe_run(args)
+
+    # --- Resume: load last.pt and require the original settings ---
     resumed = None
     if args.resume:
         resumed = torch.load(args.resume, map_location="cpu", weights_only=True)
@@ -194,6 +198,8 @@ def main() -> None:
             parser.error("Resume requires the original --batch-size (or auto)")
     elif args.batch_size == "auto" and device.type not in ("cuda", "mps"):
         parser.error("--batch-size auto needs a CUDA or MPS GPU; pass a number on CPU")
+
+    # --- Output directory ---
     output_dir = args.resume.parent if args.resume else args.output_dir
     if output_dir is None:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -201,6 +207,8 @@ def main() -> None:
     if not args.resume:
         output_dir.mkdir(parents=True, exist_ok=False)
     print(f"Device: {device}; output: {output_dir}", flush=True)
+
+    # --- Model and tokenizer ---
     model, tokenizer = load_bert_components(
         pretrained=args.initialization == "pretrained" and resumed is None,
         checkpoint=CHECKPOINT, revision=REVISION, dropout=args.dropout,
@@ -209,6 +217,8 @@ def main() -> None:
         model.load_state_dict(resumed["model_state"])
     tokenizer.save_pretrained(output_dir / "tokenizer")
     model.encoder.config.save_pretrained(output_dir / "encoder_config")
+
+    # --- Data: tokenized train and validation splits ---
     raw = load_art_dataset(include_test=False)
     collator = CandidateCollator(tokenizer)
     splits = {
@@ -217,6 +227,8 @@ def main() -> None:
                                occluded=OCCLUSIONS[args.occlude])
         for name in ("train", "validation")
     }
+
+    # --- Batch size: from the resumed run, probed on the GPU, or fixed ---
     if resumed:
         batch_size = resumed["settings"]["batch_size"]
         batch_size_selection = resumed["settings"]["batch_size_selection"]
@@ -232,6 +244,8 @@ def main() -> None:
     print(f"Batch size: {batch_size} examples ({batch_size_selection})", flush=True)
     model.to(device)
     validation_loader = DataLoader(splits["validation"], batch_size=batch_size, collate_fn=collator)
+
+    # --- Schedule length and saved run configuration ---
     steps_per_epoch = math.ceil(len(splits["train"]) / batch_size)
     total_steps = steps_per_epoch * args.epochs
     warmup_steps = round(args.warmup_ratio * total_steps)
@@ -252,6 +266,8 @@ def main() -> None:
         "split_fingerprints": {name: raw[name]._fingerprint for name in splits},
     }
     (output_dir / "config.json").write_text(json.dumps(settings, indent=2) + "\n")
+
+    # --- Optimizer and scheduler (no weight decay on biases and LayerNorm) ---
     decay, no_decay = [], []
     for parameter in model.parameters():
         (no_decay if parameter.ndim == 1 else decay).append(parameter)
@@ -265,6 +281,8 @@ def main() -> None:
         # current learning rate, and the scheduler state restores the step count.
         optimizer.load_state_dict(resumed["optimizer_state"])
         scheduler.load_state_dict(resumed["scheduler_state"])
+
+    # --- Training state: fresh, or continued from the resumed run ---
     best = tuple(resumed["best"]) if resumed else (-1.0, float("-inf"))
     stale = resumed["stale"] if resumed else 0
     start_epoch = resumed["epoch"] + 1 if resumed else 1
@@ -273,6 +291,8 @@ def main() -> None:
     previous_seconds = resumed["metrics"]["elapsed_seconds"] if resumed else 0.0
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+
+    # --- Experiment tracking (W&B) ---
     tracking_config = TrackingConfig(project=args.wandb_project, mode=args.wandb_mode)
     with start_run(
         settings, run_name, output_dir, tracking_config, args.wandb_group,
@@ -283,6 +303,8 @@ def main() -> None:
             tracking.name = run_name
         identity = run_details(tracking, args.wandb_mode)
         (output_dir / "wandb.json").write_text(json.dumps(identity, indent=2) + "\n")
+
+        # --- Training loop ---
         started = perf_counter()
         for epoch in range(start_epoch, args.epochs + 1):
             # Epoch-specific seeds make dropout and shuffling reproducible on resume.
@@ -299,6 +321,8 @@ def main() -> None:
                 optimizer, 1.0, scheduler,
             )
             validation = run_epoch(model, tqdm(validation_loader, desc=f"Epoch {epoch} validation"), device)
+
+            # --- Log epoch metrics (metrics.jsonl and W&B) ---
             metrics = {
                 "epoch": epoch, "train": train, "validation": validation,
                 "learning_rate": learning_rate,
@@ -312,6 +336,8 @@ def main() -> None:
                 **{f"train/{key}": value for key, value in train.items() if key != "examples"},
                 **{f"validation/{key}": value for key, value in validation.items() if key != "examples"},
             }, step=epoch)
+
+            # --- Checkpoints (best.pt, last.pt) and early stopping ---
             last_epoch = epoch
             score = (validation["accuracy"], -validation["loss"])
             payload = {"model_state": model.state_dict(), "epoch": epoch, "metrics": metrics}
@@ -329,6 +355,8 @@ def main() -> None:
             print(json.dumps(metrics), flush=True)
             if stale >= args.patience:
                 break
+
+        # --- Verify the best checkpoint and build the summary ---
         training_seconds = previous_seconds + perf_counter() - started
         peak_memory = torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else None
         # Verify that saved weights restore the best validation result without the source weights.
@@ -359,6 +387,8 @@ def main() -> None:
             **identity,
         }
         tracking.summary.update(summary)
+
+    # --- Write the summary and clean up ---
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     # The run is complete, so the resume checkpoint (weights + optimizer, ~1.3 GB) is no longer needed.
     (output_dir / "last.pt").unlink(missing_ok=True)
